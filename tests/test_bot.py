@@ -31,6 +31,7 @@ def _make_config(tmp_path: Path, **overrides: object) -> BotConfig:
         "ucp_clan_url": "https://ucp.jade.mp/clans/48",
         "ucp_session_cookie": "",
         "ucp_fixture_path": FIXTURE_PATH,
+        "ucp_source": "fixture",
         "guild_id": None,
     }
     defaults.update(overrides)

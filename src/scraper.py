@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sys
+import time
+from typing import Any
+from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Tag
+import httpx
 
 
 @dataclass(frozen=True)
@@ -21,6 +25,30 @@ class Member:
     rank: int
     days: int
     total_deposited: int
+
+
+class UCPScraperError(RuntimeError):
+    """Base error raised when fetching or parsing live UCP clan data fails."""
+
+
+class UCPSessionExpiredError(UCPScraperError):
+    """Raised when the UCP rejects or redirects due to an expired/missing session cookie."""
+
+
+class UCPFetchError(UCPScraperError):
+    """Raised on network, HTTP, or payload errors while fetching live UCP data."""
+
+
+DEFAULT_CACHE_TTL_SECONDS = 300.0
+DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
+_JADE_CLAN_PATH_RE = re.compile(r"^/clans/(\d+)/?$")
+_LOGIN_HTML_MARKERS = (
+    'action="/login"',
+    'href="/login"',
+    "type=\"password\"",
+    "type='password'",
+    "ucp-login",
+)
 
 
 _DASH_VALUES = {"", "-", "–", "—", "n/a", "none"}
@@ -382,6 +410,367 @@ def parse_roster_input(
     if html_members:
         return html_members
     return parse_plain_text_members(raw, reference_time=reference_time)
+
+
+def resolve_ucp_api_url(clan_url: str, api_url: str = "") -> str | None:
+    """Resolve the JSON API URL for a UCP clan page.
+
+    ``ucp.jade.mp`` is an Angular SPA whose frontend routes ``/api/...`` calls
+    to ``https://ucp-api.jade.mp/api/...``. When ``api_url`` is not explicitly
+    provided, ``https://ucp.jade.mp/clans/<id>`` automatically maps to
+    ``https://ucp-api.jade.mp/api/clans/<id>``.
+    """
+    explicit = api_url.strip()
+    if explicit:
+        return explicit
+
+    parsed = urlparse(clan_url.strip())
+    if parsed.hostname and parsed.hostname.lower() == "ucp.jade.mp":
+        match = _JADE_CLAN_PATH_RE.match(parsed.path)
+        if match:
+            clan_id = match.group(1)
+            return f"https://ucp-api.jade.mp/api/clans/{clan_id}"
+    return None
+
+
+def _parse_json_days(
+    raw_value: Any,
+    *,
+    reference_time: datetime | None = None,
+) -> int:
+    if isinstance(raw_value, bool):
+        return 0
+    if isinstance(raw_value, (int, float)):
+        numeric = float(raw_value)
+        # Heuristic: treat large numbers as Unix epoch timestamps (seconds or ms).
+        if numeric > 1_000_000_000_000:
+            numeric /= 1000.0
+        if numeric > 1_000_000_000:
+            ref = reference_time or datetime.now(timezone.utc)
+            if ref.tzinfo is None:
+                ref = ref.replace(tzinfo=timezone.utc)
+            joined_dt = datetime.fromtimestamp(numeric, tz=timezone.utc)
+            return max(0, int((ref - joined_dt).total_seconds() // 86400))
+        return max(0, int(numeric))
+
+    text = str(raw_value).strip()
+    if not text:
+        return 0
+
+    # Try ISO-8601 timestamp (e.g. "2026-12-19T13:03:00Z" or with offset).
+    iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        joined_dt = datetime.fromisoformat(iso_candidate)
+        ref = reference_time or (
+            datetime.now(timezone.utc) if joined_dt.tzinfo is not None else datetime.now()
+        )
+        if joined_dt.tzinfo is not None and ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        elif joined_dt.tzinfo is None and ref.tzinfo is not None:
+            joined_dt = joined_dt.replace(tzinfo=timezone.utc)
+        return max(0, int((ref - joined_dt).total_seconds() // 86400))
+    except ValueError:
+        pass
+
+    return parse_days(text, title=text, reference_time=reference_time)
+
+
+def _extract_json_member_list(payload: Any) -> list[Mapping[str, Any]]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, Mapping)]
+    if not isinstance(payload, Mapping):
+        return []
+
+    for key in ("members", "roster", "players"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            return [item for item in val if isinstance(item, Mapping)]
+
+    for container_key in ("clan", "data", "result"):
+        nested = payload.get(container_key)
+        if isinstance(nested, Mapping):
+            extracted = _extract_json_member_list(nested)
+            if extracted:
+                return extracted
+
+    return []
+
+
+def _first_present(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
+def parse_clan_members_json(
+    payload: Any,
+    *,
+    reference_time: datetime | None = None,
+) -> list[Member]:
+    """Parse clan member records from a JSON API response payload."""
+    if isinstance(payload, Mapping):
+        if payload.get("authenticated") is False:
+            raise UCPSessionExpiredError(
+                "UCP API indicated the session is not authenticated."
+            )
+        error_val = str(payload.get("error", "")).strip().lower()
+        if error_val in {"unauthorized", "unauthenticated", "invalid_session", "session_expired"}:
+            raise UCPSessionExpiredError(
+                f"UCP API rejected the session ({payload.get('error')!r})."
+            )
+
+    raw_members = _extract_json_member_list(payload)
+    members: list[Member] = []
+    for item in raw_members:
+        ign_raw = _first_present(
+            item,
+            ("ign", "name", "username", "player", "player_name", "playerName", "nickname"),
+        )
+        if ign_raw is None:
+            player_obj = item.get("player")
+            if isinstance(player_obj, Mapping):
+                ign_raw = _first_present(player_obj, ("name", "username", "ign"))
+        if not ign_raw:
+            continue
+        ign = str(ign_raw).strip()
+        if not ign:
+            continue
+
+        rank_raw = _first_present(
+            item,
+            ("rank", "clan_rank", "clanRank", "rank_id", "rankId"),
+        )
+        if rank_raw is None:
+            continue
+        rank = (
+            int(rank_raw)
+            if isinstance(rank_raw, int) and not isinstance(rank_raw, bool)
+            else parse_rank(str(rank_raw))
+        )
+
+        days_raw = _first_present(
+            item,
+            ("days", "clan_days", "clanDays", "joined_at", "joinedAt", "joined", "join_date", "joinDate"),
+        )
+        days = (
+            _parse_json_days(days_raw, reference_time=reference_time)
+            if days_raw is not None
+            else 0
+        )
+
+        deposited_raw = _first_present(
+            item,
+            (
+                "total_deposited",
+                "totalDeposited",
+                "deposited_money",
+                "depositedMoney",
+                "deposited",
+                "money",
+                "cash",
+                "donated",
+            ),
+        )
+        if isinstance(deposited_raw, Mapping):
+            deposited_raw = _first_present(
+                deposited_raw, ("money", "dollars", "cash", "amount")
+            )
+        if deposited_raw is None:
+            total_deposited = 0
+        elif isinstance(deposited_raw, int) and not isinstance(deposited_raw, bool):
+            total_deposited = max(0, deposited_raw)
+        elif isinstance(deposited_raw, float):
+            total_deposited = max(0, int(deposited_raw))
+        else:
+            total_deposited = parse_money_amount(str(deposited_raw))
+
+        members.append(
+            Member(
+                ign=ign,
+                rank=rank,
+                days=days,
+                total_deposited=total_deposited,
+            )
+        )
+
+    return members
+
+
+def _looks_like_login_page(response: httpx.Response) -> bool:
+    url_path = urlparse(str(response.url)).path.lower()
+    if any(token in url_path for token in ("/login", "/signin", "/auth")):
+        return True
+    body_lower = response.text.lower()
+    return any(marker in body_lower for marker in _LOGIN_HTML_MARKERS)
+
+
+class UCPClient:
+    """Async HTTP client for fetching live clan rosters from jade.mp UCP.
+
+    Features:
+    - Sends session cookie from configuration without logging secret values.
+    - Supports both JSON API endpoints (for the jade.mp Angular SPA) and
+      server-rendered HTML pages.
+    - 5-minute in-memory TTL cache (configurable via ``cache_ttl_seconds``).
+    - Raises ``UCPSessionExpiredError`` on 401/403 or login redirects so callers
+      can alert staff cleanly instead of crashing.
+    """
+
+    def __init__(
+        self,
+        clan_url: str,
+        *,
+        session_cookie: str = "",
+        api_url: str = "",
+        cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+        timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+        transport: httpx.AsyncBaseTransport | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.clan_url = clan_url.strip()
+        self.api_url = resolve_ucp_api_url(self.clan_url, api_url)
+        self._session_cookie = session_cookie.strip()
+        self.cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
+        self.timeout_seconds = float(timeout_seconds)
+        self._transport = transport
+        self._clock = clock or time.monotonic
+
+        self._cached_members: list[Member] | None = None
+        self._cached_at: float | None = None
+
+    def clear_cache(self) -> None:
+        """Invalidate any cached roster."""
+        self._cached_members = None
+        self._cached_at = None
+
+    def _get_cached_members(self) -> list[Member] | None:
+        if self._cached_members is None or self._cached_at is None:
+            return None
+        if self.cache_ttl_seconds <= 0:
+            return None
+        if (self._clock() - self._cached_at) < self.cache_ttl_seconds:
+            return list(self._cached_members)
+        return None
+
+    def _build_headers(self, *, prefer_json: bool) -> dict[str, str]:
+        headers = {
+            "User-Agent": "RequiemClanBot/1.0 (+https://ucp.jade.mp)",
+            "Accept": (
+                "application/json, text/plain, */*"
+                if prefer_json
+                else "text/html, application/xhtml+xml, application/json;q=0.9, */*;q=0.8"
+            ),
+        }
+        if self._session_cookie:
+            headers["Cookie"] = self._session_cookie
+        return headers
+
+    async def _request_and_parse(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        prefer_json: bool,
+        reference_time: datetime | None,
+    ) -> list[Member]:
+        try:
+            response = await client.get(
+                url,
+                headers=self._build_headers(prefer_json=prefer_json),
+            )
+        except httpx.TimeoutException as exc:
+            raise UCPFetchError(f"Timed out connecting to UCP ({url}).") from exc
+        except httpx.HTTPError as exc:
+            raise UCPFetchError(f"Network error while fetching UCP ({url}): {exc}") from exc
+
+        if response.status_code in (401, 403):
+            raise UCPSessionExpiredError(
+                f"UCP returned HTTP {response.status_code} for {url}. "
+                "The UCP session cookie is missing or expired."
+            )
+
+        if response.status_code >= 400:
+            raise UCPFetchError(
+                f"UCP returned HTTP {response.status_code} for {url}."
+            )
+
+        content_type = response.headers.get("content-type", "").lower()
+        if "application/json" in content_type or response.text.lstrip().startswith(("{", "[")):
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise UCPFetchError(
+                    f"UCP returned invalid JSON from {url}."
+                ) from exc
+            return parse_clan_members_json(payload, reference_time=reference_time)
+
+        members = parse_clan_members(response.text, reference_time=reference_time)
+        if members:
+            return members
+
+        if _looks_like_login_page(response):
+            raise UCPSessionExpiredError(
+                "UCP redirected to a login page. The UCP session cookie has expired."
+            )
+
+        return []
+
+    async def fetch_members(
+        self,
+        *,
+        force_refresh: bool = False,
+        reference_time: datetime | None = None,
+    ) -> list[Member]:
+        """Fetch live clan members from UCP, using the 5-minute in-memory cache."""
+        if not force_refresh:
+            cached = self._get_cached_members()
+            if cached is not None:
+                return cached
+
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=self.timeout_seconds,
+            transport=self._transport,
+        ) as client:
+            api_error: UCPScraperError | None = None
+
+            if self.api_url:
+                try:
+                    members = await self._request_and_parse(
+                        client,
+                        self.api_url,
+                        prefer_json=True,
+                        reference_time=reference_time,
+                    )
+                    if members:
+                        self._cached_members = list(members)
+                        self._cached_at = self._clock()
+                        return members
+                except UCPSessionExpiredError:
+                    raise
+                except UCPScraperError as exc:
+                    api_error = exc
+
+            members = await self._request_and_parse(
+                client,
+                self.clan_url,
+                prefer_json=False,
+                reference_time=reference_time,
+            )
+            if members:
+                self._cached_members = list(members)
+                self._cached_at = self._clock()
+                return members
+
+            if api_error is not None:
+                raise api_error
+
+            raise UCPFetchError(
+                "UCP responded without a parseable clan member list. "
+                "Because ucp.jade.mp is an Angular SPA, verify UCP_API_URL and "
+                "UCP_SESSION_COOKIE in .env, or use /import-text as a fallback."
+            )
 
 
 def format_members_table(members: Sequence[Member]) -> str:

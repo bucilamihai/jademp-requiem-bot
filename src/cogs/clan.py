@@ -21,7 +21,14 @@ from src.logic import (
     find_eligible_rankups,
     match_members_to_discord,
 )
-from src.scraper import Member, parse_clan_members, parse_roster_input
+from src.scraper import (
+    Member,
+    UCPClient,
+    UCPFetchError,
+    UCPSessionExpiredError,
+    parse_clan_members,
+    parse_roster_input,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -229,23 +236,34 @@ class ClanCog(commands.Cog):
         config: BotConfig,
         *,
         roster_fetcher: RosterFetcher | None = None,
+        ucp_client: UCPClient | None = None,
     ) -> None:
         self.bot = bot
         self.db = db
         self.config = config
-        self._roster_fetcher: RosterFetcher = roster_fetcher or self._load_fixture_roster
+        self._roster_fetcher = roster_fetcher
+        self.ucp_client = ucp_client or UCPClient(
+            config.ucp_clan_url,
+            session_cookie=config.ucp_session_cookie,
+            api_url=config.ucp_api_url,
+            cache_ttl_seconds=config.ucp_cache_ttl_seconds,
+        )
 
     async def _load_fixture_roster(self) -> list[Member]:
-        """Default Phase 3 roster source reading from the local sanitized HTML fixture."""
+        """Read clan roster from the local sanitized HTML fixture."""
         fixture_path = self.config.ucp_fixture_path
         if not fixture_path.is_file():
             raise FileNotFoundError(f"UCP fixture file not found: {fixture_path}")
         html = fixture_path.read_text(encoding="utf-8")
         return parse_clan_members(html)
 
-    async def fetch_roster(self) -> list[Member]:
-        """Fetch the current clan member roster using the configured fetcher."""
-        return await self._roster_fetcher()
+    async def fetch_roster(self, *, force_refresh: bool = False) -> list[Member]:
+        """Fetch the current clan member roster from live UCP, fixture, or custom fetcher."""
+        if self._roster_fetcher is not None:
+            return await self._roster_fetcher()
+        if self.config.ucp_source == "fixture":
+            return await self._load_fixture_roster()
+        return await self.ucp_client.fetch_members(force_refresh=force_refresh)
 
     def _resolve_report_snapshots(
         self,
@@ -302,19 +320,48 @@ class ClanCog(commands.Cog):
         name="makesnapshot",
         description="Capture and save a clan roster snapshot.",
     )
-    @app_commands.describe(type="Snapshot period type (start, end, or manual).")
+    @app_commands.describe(
+        type="Snapshot period type (start, end, or manual).",
+        force_refresh="Bypass the 5-minute UCP cache and fetch fresh live data.",
+    )
     @app_commands.choices(type=PERIOD_CHOICES)
     @staff_only()
     async def makesnapshot(
         self,
         interaction: discord.Interaction,
         type: app_commands.Choice[str] | None = None,
+        force_refresh: bool = False,
     ) -> None:
         period_type = type.value if type is not None else "manual"
         await interaction.response.defer(thinking=True)
 
         try:
-            members = await self.fetch_roster()
+            members = await self.fetch_roster(force_refresh=force_refresh)
+        except UCPSessionExpiredError as exc:
+            logger.warning("UCP session expired during /makesnapshot: %s", exc)
+            alert = discord.Embed(
+                title="UCP Session Expired",
+                description=(
+                    f"{exc}\n\n"
+                    "Update `UCP_SESSION_COOKIE` in `.env` and restart the bot, "
+                    "or use `/import-text` as a temporary manual fallback."
+                ),
+                color=discord.Color.red(),
+            )
+            await interaction.followup.send(embed=alert)
+            return
+        except UCPFetchError as exc:
+            logger.error("UCP fetch failed during /makesnapshot: %s", exc)
+            alert = discord.Embed(
+                title="UCP Fetch Failed",
+                description=(
+                    f"{exc}\n\n"
+                    "You can retry shortly or use `/import-text` to import the roster manually."
+                ),
+                color=discord.Color.orange(),
+            )
+            await interaction.followup.send(embed=alert)
+            return
         except Exception as exc:
             logger.exception("Failed to fetch clan roster for /makesnapshot")
             await interaction.followup.send(
@@ -717,5 +764,6 @@ async def setup(bot: commands.Bot) -> None:
             bot.db,  # type: ignore[attr-defined]
             bot.config,  # type: ignore[attr-defined]
             roster_fetcher=getattr(bot, "roster_fetcher", None),
+            ucp_client=getattr(bot, "ucp_client", None),
         )
     )

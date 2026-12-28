@@ -7,7 +7,7 @@ Core workflow: **Plan -> Build small -> Verify with tests -> Commit.**
 - [x] **Phase 1** — Repo Setup & HTML Parser (`src/scraper.py`, `tests/test_scraper.py`)
 - [x] **Phase 2** — SQLite Database, Snapshots & Rank-Up Logic (`src/database.py`, `src/logic.py`, `tests/test_logic.py`)
 - [x] **Phase 3** — Discord Bot & Staff Channel Guards (`src/config.py`, `src/cogs/clan.py`, `src/main.py`, `tests/test_bot.py`)
-- [ ] **Phase 4** — Live UCP Fetching & Weekly Schedule *(next up)*
+- [x] **Phase 4** — Live UCP Fetching & Weekly Schedule (`src/scraper.py`, `src/config.py`, `src/cogs/clan.py`, `src/main.py`, `tests/test_phase4.py`)
 
 ---
 
