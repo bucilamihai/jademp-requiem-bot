@@ -6,8 +6,8 @@ Core workflow: **Plan -> Build small -> Verify with tests -> Commit.**
 - [x] **Step 0** — Workspace Prep (`GEMINI.md`, sanitized UCP HTML fixture, `.venv`)
 - [x] **Phase 1** — Repo Setup & HTML Parser (`src/scraper.py`, `tests/test_scraper.py`)
 - [x] **Phase 2** — SQLite Database, Snapshots & Rank-Up Logic (`src/database.py`, `src/logic.py`, `tests/test_logic.py`)
-- [ ] **Phase 3** — Discord Bot & Staff Channel Guards *(next up)*
-- [ ] **Phase 4** — Live UCP Fetching & Weekly Schedule
+- [x] **Phase 3** — Discord Bot & Staff Channel Guards (`src/config.py`, `src/cogs/clan.py`, `src/main.py`, `tests/test_bot.py`)
+- [ ] **Phase 4** — Live UCP Fetching & Weekly Schedule *(next up)*
 
 ---
 

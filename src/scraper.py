@@ -299,6 +299,91 @@ def parse_clan_members(
     return members
 
 
+def parse_plain_text_members(
+    text: str,
+    *,
+    reference_time: datetime | None = None,
+) -> list[Member]:
+    """Parse plain-text or tab/pipe/semicolon-separated clan roster lines.
+
+    Supports lines copied directly from the UCP table or formatted manually:
+    - 5 columns: ``Player | Rank | Level | Joined | Deposited``
+    - 4 columns: ``Player | Rank | Days | Deposited``
+    Header lines (e.g. starting with ``Player``) and blank lines are skipped.
+    """
+    members: list[Member] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or set(line) <= {"-", "="}:
+            continue
+
+        if "\t" in line:
+            parts = [part.strip() for part in line.split("\t") if part.strip()]
+        elif "|" in line:
+            parts = [part.strip() for part in line.split("|") if part.strip()]
+        elif ";" in line:
+            parts = [part.strip() for part in line.split(";") if part.strip()]
+        else:
+            continue
+
+        if len(parts) < 4:
+            continue
+
+        first_lower = parts[0].lower()
+        if first_lower in {"player", "member", "ign", "name", "#"}:
+            continue
+
+        if len(parts) >= 5:
+            ign_raw, rank_raw, days_raw, deposited_raw = (
+                parts[0],
+                parts[1],
+                parts[3],
+                parts[4],
+            )
+        else:
+            ign_raw, rank_raw, days_raw, deposited_raw = (
+                parts[0],
+                parts[1],
+                parts[2],
+                parts[3],
+            )
+
+        try:
+            rank = parse_rank(rank_raw)
+            days = parse_days(days_raw, reference_time=reference_time)
+            deposited = parse_money_amount(deposited_raw)
+        except ValueError:
+            continue
+
+        if not ign_raw:
+            continue
+
+        members.append(
+            Member(
+                ign=ign_raw,
+                rank=rank,
+                days=days,
+                total_deposited=deposited,
+            )
+        )
+
+    return members
+
+
+def parse_roster_input(
+    raw: str,
+    *,
+    reference_time: datetime | None = None,
+) -> list[Member]:
+    """Parse either UCP HTML or plain-text table rows into `Member` records."""
+    if not raw or not raw.strip():
+        return []
+    html_members = parse_clan_members(raw, reference_time=reference_time)
+    if html_members:
+        return html_members
+    return parse_plain_text_members(raw, reference_time=reference_time)
+
+
 def format_members_table(members: Sequence[Member]) -> str:
     """Format parsed clan members as a human-readable aligned table."""
     lines = [
