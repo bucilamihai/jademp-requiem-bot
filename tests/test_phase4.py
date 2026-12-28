@@ -113,6 +113,20 @@ class TestResolveApiUrlAndJsonParsing:
             parse_clan_members_json({"authenticated": False})
         with pytest.raises(UCPSessionExpiredError):
             parse_clan_members_json({"error": "unauthorized"})
+        # Real jade.mp behavior: HTTP 200 with isMember=false and deposited=null on all members
+        with pytest.raises(UCPSessionExpiredError, match="isMember=false"):
+            parse_clan_members_json(
+                {
+                    "id": 48,
+                    "name": "Requiem",
+                    "isMember": False,
+                    "isLeader": False,
+                    "members": [
+                        {"name": "IAmHelyx", "rank": 7, "joinedAt": 1797678225783, "deposited": None},
+                        {"name": "Casmol3", "rank": 6, "joinedAt": 1797764211962, "deposited": None},
+                    ],
+                }
+            )
 
 
 class TestLiveUCPClient:

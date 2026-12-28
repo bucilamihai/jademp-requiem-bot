@@ -521,6 +521,17 @@ def parse_clan_members_json(
             )
 
     raw_members = _extract_json_member_list(payload)
+    if (
+        isinstance(payload, Mapping)
+        and payload.get("isMember") is False
+        and raw_members
+        and all(item.get("deposited") is None for item in raw_members)
+    ):
+        raise UCPSessionExpiredError(
+            "UCP API returned public roster data (isMember=false) with deposit amounts hidden. "
+            "Set a valid clan member UCP_SESSION_COOKIE in .env (or use UCP_SOURCE=fixture for offline testing)."
+        )
+
     members: list[Member] = []
     for item in raw_members:
         ign_raw = _first_present(
@@ -574,7 +585,7 @@ def parse_clan_members_json(
         )
         if isinstance(deposited_raw, Mapping):
             deposited_raw = _first_present(
-                deposited_raw, ("money", "dollars", "cash", "amount")
+                deposited_raw, ("money", "dollars", "cash", "amount", "value", "total")
             )
         if deposited_raw is None:
             total_deposited = 0
