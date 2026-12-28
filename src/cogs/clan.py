@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+import html as html_lib
 import io
 import logging
 
@@ -169,6 +171,200 @@ def format_delta_report_text(
         lines.append("Ignored Accounts: " + ", ".join(report.ignored_igns))
 
     return "\n".join(lines)
+
+
+def format_snapshot_html(
+    snapshot: SnapshotRecord,
+    members: Sequence[Member],
+) -> str:
+    """Render a self-contained, searchable HTML report for a single snapshot."""
+    sorted_members = sorted(
+        members,
+        key=lambda m: (-m.rank, -m.total_deposited, m.ign.casefold()),
+    )
+    total_deposited = sum(m.total_deposited for m in sorted_members)
+    rank_counts = Counter(m.rank for m in sorted_members)
+    rank_summary = " &middot; ".join(
+        f"R{rank}: {count}" for rank, count in sorted(rank_counts.items(), reverse=True)
+    )
+
+    rows_html: list[str] = []
+    for idx, member in enumerate(sorted_members, start=1):
+        escaped_ign = html_lib.escape(member.ign)
+        rows_html.append(
+            f"<tr>"
+            f"<td data-sort='{idx}'>{idx}</td>"
+            f"<td class='ign' data-sort='{html_lib.escape(member.ign.casefold())}'>{escaped_ign}</td>"
+            f"<td data-sort='{member.rank}'><span class='badge r{member.rank}'>Rank {member.rank}</span></td>"
+            f"<td class='num' data-sort='{member.days}'>{member.days}</td>"
+            f"<td class='num money' data-sort='{member.total_deposited}'>${member.total_deposited:,}</td>"
+            f"</tr>"
+        )
+
+    note_block = (
+        f"<div class='meta-item'><span>Note</span><strong>{html_lib.escape(snapshot.note)}</strong></div>"
+        if snapshot.note
+        else ""
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Requiem Snapshot #{snapshot.id}</title>
+<style>
+  :root {{
+    --bg: #0f1117;
+    --card: #181b24;
+    --border: #2a2f3d;
+    --text: #e6e8ef;
+    --muted: #9aa3b2;
+    --accent: #5865f2;
+    --green: #3ba55d;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }}
+  .container {{ max-width: 960px; margin: 0 auto; }}
+  h1 {{ margin: 0 0 6px; font-size: 1.6rem; }}
+  .subtitle {{ color: var(--muted); margin-bottom: 20px; font-size: 0.92rem; }}
+  .cards {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }}
+  .meta-item {{
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }}
+  .meta-item span {{
+    display: block;
+    font-size: 0.78rem;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 4px;
+  }}
+  .meta-item strong {{ font-size: 1.05rem; }}
+  .controls {{
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }}
+  #search {{
+    flex: 1;
+    min-width: 220px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    font-size: 0.95rem;
+  }}
+  .table-wrap {{
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow-x: auto;
+  }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.94rem; }}
+  th, td {{ padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--border); }}
+  th {{
+    background: #131620;
+    color: var(--muted);
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }}
+  th:hover {{ color: var(--text); }}
+  tr:last-child td {{ border-bottom: none; }}
+  tr:hover td {{ background: rgba(88, 101, 242, 0.08); }}
+  .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  .money {{ color: #6ee7b7; font-weight: 600; }}
+  .ign {{ font-weight: 600; }}
+  .badge {{
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    background: #2b3040;
+  }}
+  .badge.r7 {{ background: #7c2d12; color: #fed7aa; }}
+  .badge.r6 {{ background: #4c1d95; color: #ddd6fe; }}
+  .badge.r5, .badge.r4, .badge.r3 {{ background: #1e3a8a; color: #bfdbfe; }}
+  .badge.r2 {{ background: #064e3b; color: #a7f3d0; }}
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Requiem Clan Snapshot #{snapshot.id}</h1>
+  <div class="subtitle">UTC {html_lib.escape(snapshot.created_at)} &middot; {rank_summary or 'No members'}</div>
+  <div class="cards">
+    <div class="meta-item"><span>Type</span><strong>{html_lib.escape(snapshot.period_type)}</strong></div>
+    <div class="meta-item"><span>Members</span><strong>{len(sorted_members)}</strong></div>
+    <div class="meta-item"><span>Total Deposited</span><strong>${total_deposited:,}</strong></div>
+    {note_block}
+  </div>
+  <div class="controls">
+    <input id="search" type="search" placeholder="Filter by player IGN..." oninput="filterRows()">
+  </div>
+  <div class="table-wrap">
+    <table id="roster">
+      <thead>
+        <tr>
+          <th onclick="sortTable(0, true)">#</th>
+          <th onclick="sortTable(1, false)">Player (IGN)</th>
+          <th onclick="sortTable(2, true)">Rank</th>
+          <th class="num" onclick="sortTable(3, true)">Days</th>
+          <th class="num" onclick="sortTable(4, true)">Deposited</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(rows_html)}
+      </tbody>
+    </table>
+  </div>
+</div>
+<script>
+let sortDir = {{}};
+function filterRows() {{
+  const q = document.getElementById('search').value.trim().toLowerCase();
+  const rows = document.querySelectorAll('#roster tbody tr');
+  rows.forEach(r => {{
+    const ign = r.children[1].textContent.toLowerCase();
+    r.style.display = ign.includes(q) ? '' : 'none';
+  }});
+}}
+function sortTable(col, numeric) {{
+  const tbody = document.querySelector('#roster tbody');
+  const rows = Array.from(tbody.querySelectorAll('tr'));
+  sortDir[col] = !sortDir[col];
+  const asc = sortDir[col];
+  rows.sort((a, b) => {{
+    const av = a.children[col].getAttribute('data-sort') || '';
+    const bv = b.children[col].getAttribute('data-sort') || '';
+    if (numeric) return asc ? Number(av) - Number(bv) : Number(bv) - Number(av);
+    return asc ? av.localeCompare(bv) : bv.localeCompare(av);
+  }});
+  rows.forEach(r => tbody.appendChild(r));
+}}
+</script>
+</body>
+</html>
+"""
 
 
 def format_rules_lines(rules: Sequence[RankRule]) -> str:
@@ -390,6 +586,97 @@ class ClanCog(commands.Cog):
         embed.set_footer(text=f"UTC {snapshot.created_at}")
 
         await interaction.followup.send(embed=embed)
+
+    @app_commands.command(
+        name="snapshots",
+        description="List saved snapshots or export a snapshot's roster as a formatted HTML file.",
+    )
+    @app_commands.describe(
+        snapshot_id="Snapshot ID to inspect (attaches a formatted HTML roster file).",
+        latest="Set True to inspect the most recent snapshot directly.",
+    )
+    @staff_only()
+    async def snapshots(
+        self,
+        interaction: discord.Interaction,
+        snapshot_id: int | None = None,
+        latest: bool = False,
+    ) -> None:
+        if snapshot_id is None and not latest:
+            recent = self.db.list_snapshots(limit=15)
+            if not recent:
+                await send_ephemeral_error(
+                    interaction,
+                    "No snapshots saved yet. Run `/makesnapshot` first.",
+                )
+                return
+
+            lines = [
+                f"- **`#{snap.id}`** (`{snap.period_type}`) — **{snap.member_count}** members · `{snap.created_at[:19].replace('T', ' ')} UTC`"
+                for snap in recent
+            ]
+            embed = discord.Embed(
+                title=f"Saved Snapshots (Latest {len(recent)})",
+                description="\n".join(lines),
+                color=discord.Color.blurple(),
+            )
+            embed.set_footer(
+                text="Use /snapshots snapshot_id:<id> or /snapshots latest:True to open the formatted HTML table."
+            )
+            await interaction.response.send_message(embed=embed)
+            return
+
+        snapshot = (
+            self.db.get_snapshot(snapshot_id)
+            if snapshot_id is not None
+            else self.db.get_latest_snapshot()
+        )
+        if snapshot is None:
+            msg = (
+                f"Snapshot `#{snapshot_id}` was not found."
+                if snapshot_id is not None
+                else "No snapshots saved yet. Run `/makesnapshot` first."
+            )
+            await send_ephemeral_error(interaction, msg)
+            return
+
+        members = self.db.get_snapshot_members(snapshot.id)
+        total_deposited = sum(m.total_deposited for m in members)
+        rank_counts = Counter(m.rank for m in members)
+        rank_breakdown = " · ".join(
+            f"R{rank}: **{count}**"
+            for rank, count in sorted(rank_counts.items(), reverse=True)
+        )
+        top_members = sorted(
+            members,
+            key=lambda m: (-m.total_deposited, -m.rank, m.ign.casefold()),
+        )[:5]
+        top_lines = [
+            f"`{idx}.` **{m.ign}** (R{m.rank}, {m.days}d) — `${m.total_deposited:,}`"
+            for idx, m in enumerate(top_members, start=1)
+        ]
+
+        embed = discord.Embed(
+            title=f"Snapshot #{snapshot.id} Roster",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(name="Type", value=f"`{snapshot.period_type}`", inline=True)
+        embed.add_field(name="Members", value=str(len(members)), inline=True)
+        embed.add_field(name="Total Deposited", value=f"`${total_deposited:,}`", inline=True)
+        if rank_breakdown:
+            embed.add_field(name="Ranks", value=rank_breakdown, inline=False)
+        if top_lines:
+            embed.add_field(name="Top 5 Depositors", value="\n".join(top_lines), inline=False)
+        embed.set_footer(
+            text=f"UTC {snapshot.created_at} • Open the attached HTML file for the full searchable table"
+        )
+
+        html_content = format_snapshot_html(snapshot, members)
+        html_file = discord.File(
+            fp=io.BytesIO(html_content.encode("utf-8")),
+            filename=f"snapshot_{snapshot.id}.html",
+        )
+        await interaction.response.send_message(embed=embed, file=html_file)
 
     @app_commands.command(
         name="raport",

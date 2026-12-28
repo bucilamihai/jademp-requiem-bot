@@ -208,6 +208,7 @@ class TestStaffGuards:
         command_names = {cmd.name for cmd in commands_list}
         assert {
             "makesnapshot",
+            "snapshots",
             "raport",
             "sync-members",
             "rankups",
@@ -466,4 +467,51 @@ class TestClanSlashCommands:
         assert override is not None
         assert override.discord_id == 321321
         assert override.ignored_in_reports is True
+        db.close()
+
+    def test_snapshots_lists_and_exports_formatted_html(self, tmp_path: Path) -> None:
+        cfg = _make_config(tmp_path)
+        db = ClanDatabase(":memory:")
+        bot = RequiemBot(cfg, db=db)
+        cog = ClanCog(bot, db, cfg)
+
+        # Empty DB -> ephemeral error
+        i_empty = _make_interaction(bot)
+        asyncio.run(cog.snapshots.callback(cog, i_empty, None, False))  # type: ignore[arg-type]
+        assert i_empty.response.messages[0]["ephemeral"] is True
+
+        snap = db.create_snapshot(
+            "start",
+            [
+                Member(ign="IAmHelyx", rank=7, days=8, total_deposited=57_567_278),
+                Member(ign="Woody<script>", rank=1, days=5, total_deposited=2_000_000),
+            ],
+            note="test note",
+        )
+
+        # List view -> compact embed, no attachment
+        i_list = _make_interaction(bot)
+        asyncio.run(cog.snapshots.callback(cog, i_list, None, False))  # type: ignore[arg-type]
+        list_embed = i_list.response.messages[0]["embed"]
+        assert isinstance(list_embed, discord.Embed)
+        assert f"#{snap.id}" in (list_embed.description or "")
+        assert "file" not in i_list.response.messages[0]
+
+        # Detail view via latest=True -> summary embed + escaped standalone HTML attachment
+        i_detail = _make_interaction(bot)
+        asyncio.run(cog.snapshots.callback(cog, i_detail, None, True))  # type: ignore[arg-type]
+        detail_msg = i_detail.response.messages[0]
+        detail_embed = detail_msg["embed"]
+        html_file = detail_msg["file"]
+        assert isinstance(detail_embed, discord.Embed)
+        assert isinstance(html_file, discord.File)
+        assert html_file.filename == f"snapshot_{snap.id}.html"
+
+        html_text = html_file.fp.read().decode("utf-8")
+        assert "<!DOCTYPE html>" in html_text
+        assert "IAmHelyx" in html_text
+        assert "$57,567,278" in html_text
+        # XSS / special characters in IGN are safely HTML-escaped
+        assert "Woody&lt;script&gt;" in html_text
+        assert "Woody<script>" not in html_text
         db.close()

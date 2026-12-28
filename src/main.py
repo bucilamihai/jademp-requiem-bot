@@ -342,7 +342,7 @@ def main() -> int:
         return 1
 
     bot = create_bot(config=config)
-    bot.run(config.discord_token)
+    bot.run(config.discord_token, log_handler=None)
     return 0
 
 
