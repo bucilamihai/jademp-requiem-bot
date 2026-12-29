@@ -96,6 +96,38 @@ class TestClanDatabase:
         assert db.get_snapshot(snap2.id) is None
         assert db.get_snapshot_members(snap2.id) == []
 
+    def test_resolve_snapshot_by_code_and_legacy_db_migration(self, tmp_path: Path) -> None:
+        import sqlite3
+
+        legacy_db = tmp_path / "legacy.db"
+        conn = sqlite3.connect(legacy_db)
+        conn.executescript(
+            """
+            CREATE TABLE snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                period_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO snapshots (period_type, created_at, note)
+            VALUES ('start', '2026-12-28T10:00:00+00:00', 'legacy row');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        db = ClanDatabase(legacy_db)
+        migrated = db.resolve_snapshot("RPT-0001")
+        assert migrated is not None
+        assert migrated.id == 1
+        assert migrated.report_code == "RPT-0001"
+        assert len(migrated.web_token) >= 10
+        assert db.resolve_snapshot("rpt-0001") == migrated
+        assert db.resolve_snapshot("#1") == migrated
+        assert db.resolve_snapshot("1") == migrated
+        assert db.get_snapshot_by_token(migrated.web_token) == migrated
+        assert db.resolve_snapshot("RPT-9999") is None
+
     def test_invalid_period_type_raises(self) -> None:
         with ClanDatabase(":memory:") as db:
             with pytest.raises(ValueError, match="Invalid period_type"):

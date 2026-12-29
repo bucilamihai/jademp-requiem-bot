@@ -1,4 +1,4 @@
-"""SQLite persistence layer for clan snapshots, member overrides, and rank rules."""
+"""SQLite persistence layer for clan reports (snapshots), comparisons, overrides, and rank rules."""
 
 from __future__ import annotations
 
@@ -7,24 +7,46 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import re
+import secrets
 import sqlite3
 import threading
 
 from src.scraper import Member
 
-VALID_PERIOD_TYPES: tuple[str, ...] = ("start", "end", "manual")
+VALID_PERIOD_TYPES: tuple[str, ...] = ("start", "end", "manual", "report")
 _UNSET = object()
+_REPORT_CODE_RE = re.compile(r"^(?:rpt-?)?(\d+)$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class SnapshotRecord:
-    """Metadata describing a persisted clan roster snapshot."""
+    """Metadata describing a persisted clan roster snapshot / report."""
 
     id: int
     period_type: str
     created_at: str
     note: str
     member_count: int
+    report_code: str = ""
+    web_token: str = ""
+    created_by_id: int | None = None
+    created_by_name: str = ""
+
+
+@dataclass(frozen=True)
+class ComparisonRecord:
+    """Metadata describing a persisted comparison between two clan reports."""
+
+    id: int
+    comparison_code: str
+    web_token: str
+    start_snapshot_id: int
+    end_snapshot_id: int
+    created_at: str
+    created_by_id: int | None
+    created_by_name: str
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -49,9 +71,13 @@ class RankRule:
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    period_type TEXT NOT NULL CHECK (period_type IN ('start', 'end', 'manual')),
+    period_type TEXT NOT NULL CHECK (period_type IN ('start', 'end', 'manual', 'report')),
     created_at TEXT NOT NULL,
-    note TEXT NOT NULL DEFAULT ''
+    note TEXT NOT NULL DEFAULT '',
+    report_code TEXT UNIQUE,
+    web_token TEXT UNIQUE,
+    created_by_id INTEGER,
+    created_by_name TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS snapshot_members (
@@ -69,6 +95,21 @@ CREATE INDEX IF NOT EXISTS idx_snapshot_members_snapshot_id
 
 CREATE INDEX IF NOT EXISTS idx_snapshots_period_created
     ON snapshots(period_type, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS report_comparisons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    comparison_code TEXT UNIQUE,
+    web_token TEXT NOT NULL UNIQUE,
+    start_snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    end_snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    created_by_id INTEGER,
+    created_by_name TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_report_comparisons_created
+    ON report_comparisons(created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS member_overrides (
     ign_key TEXT PRIMARY KEY,
@@ -102,8 +143,22 @@ def _ign_key(ign: str) -> str:
     return cleaned.casefold()
 
 
+def format_report_code(snapshot_id: int) -> str:
+    """Format a human-readable report code such as ``RPT-0001``."""
+    return f"RPT-{snapshot_id:04d}"
+
+
+def format_comparison_code(comparison_id: int) -> str:
+    """Format a human-readable comparison code such as ``CMP-0001``."""
+    return f"CMP-{comparison_id:04d}"
+
+
+def _new_web_token() -> str:
+    return secrets.token_urlsafe(12)
+
+
 class ClanDatabase:
-    """SQLite database wrapper for Requiem clan tracking."""
+    """SQLite database wrapper for Requiem clan reports and tracking."""
 
     def __init__(self, db_path: str | Path = "data/clan.db") -> None:
         self._raw_path = str(db_path)
@@ -167,12 +222,53 @@ class ClanDatabase:
         self.close()
 
     def initialize(self) -> None:
-        """Create tables and indexes if they do not already exist."""
+        """Create tables/indexes and migrate legacy databases safely."""
         with self._connection() as conn:
             conn.executescript(_SCHEMA_SQL)
+            self._migrate_snapshots_table(conn)
+
+    @staticmethod
+    def _migrate_snapshots_table(conn: sqlite3.Connection) -> None:
+        """Backfill new report metadata columns on existing databases."""
+        existing_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(snapshots)").fetchall()
+        }
+
+        if "report_code" not in existing_cols:
+            conn.execute("ALTER TABLE snapshots ADD COLUMN report_code TEXT")
+        if "web_token" not in existing_cols:
+            conn.execute("ALTER TABLE snapshots ADD COLUMN web_token TEXT")
+        if "created_by_id" not in existing_cols:
+            conn.execute("ALTER TABLE snapshots ADD COLUMN created_by_id INTEGER")
+        if "created_by_name" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE snapshots ADD COLUMN created_by_name TEXT NOT NULL DEFAULT ''"
+            )
+
+        # Ensure unique indexes exist for legacy migrated tables
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_snapshots_report_code ON snapshots(report_code)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_snapshots_web_token ON snapshots(web_token)"
+        )
+
+        # Backfill report_code and web_token for any existing rows created before v2
+        rows = conn.execute(
+            "SELECT id, report_code, web_token FROM snapshots WHERE report_code IS NULL OR web_token IS NULL"
+        ).fetchall()
+        for row in rows:
+            snap_id = int(row["id"])
+            code = row["report_code"] or format_report_code(snap_id)
+            token = row["web_token"] or _new_web_token()
+            conn.execute(
+                "UPDATE snapshots SET report_code = ?, web_token = ? WHERE id = ?",
+                (code, token, snap_id),
+            )
 
     # ------------------------------------------------------------------
-    # Snapshots
+    # Snapshots / Reports
     # ------------------------------------------------------------------
 
     def create_snapshot(
@@ -182,8 +278,10 @@ class ClanDatabase:
         *,
         created_at: datetime | None = None,
         note: str = "",
+        created_by_id: int | None = None,
+        created_by_name: str = "",
     ) -> SnapshotRecord:
-        """Persist a new clan roster snapshot and its member rows."""
+        """Persist a new clan roster snapshot/report and its member rows."""
         normalized_type = period_type.strip().lower()
         if normalized_type not in VALID_PERIOD_TYPES:
             raise ValueError(
@@ -191,6 +289,8 @@ class ClanDatabase:
             )
 
         timestamp = _utc_now_iso(created_at)
+        web_token = _new_web_token()
+        clean_creator = created_by_name.strip()
 
         # Deduplicate by case-insensitive IGN if duplicate rows exist (last wins).
         unique_members: dict[str, Member] = {}
@@ -201,12 +301,27 @@ class ClanDatabase:
         with self._connection() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO snapshots (period_type, created_at, note)
-                VALUES (?, ?, ?)
+                INSERT INTO snapshots (
+                    period_type, created_at, note, web_token, created_by_id, created_by_name
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (normalized_type, timestamp, note),
+                (
+                    normalized_type,
+                    timestamp,
+                    note,
+                    web_token,
+                    created_by_id,
+                    clean_creator,
+                ),
             )
             snapshot_id = int(cursor.lastrowid)
+            report_code = format_report_code(snapshot_id)
+
+            conn.execute(
+                "UPDATE snapshots SET report_code = ? WHERE id = ?",
+                (report_code, snapshot_id),
+            )
 
             conn.executemany(
                 """
@@ -233,10 +348,14 @@ class ClanDatabase:
             created_at=timestamp,
             note=note,
             member_count=len(member_rows),
+            report_code=report_code,
+            web_token=web_token,
+            created_by_id=created_by_id,
+            created_by_name=clean_creator,
         )
 
     def get_snapshot(self, snapshot_id: int) -> SnapshotRecord | None:
-        """Fetch metadata for a single snapshot by ID."""
+        """Fetch metadata for a single snapshot by numeric ID."""
         with self._connection() as conn:
             row = conn.execute(
                 """
@@ -245,6 +364,10 @@ class ClanDatabase:
                     s.period_type,
                     s.created_at,
                     s.note,
+                    s.report_code,
+                    s.web_token,
+                    s.created_by_id,
+                    s.created_by_name,
                     COUNT(sm.id) AS member_count
                 FROM snapshots s
                 LEFT JOIN snapshot_members sm ON sm.snapshot_id = s.id
@@ -256,6 +379,73 @@ class ClanDatabase:
         if row is None:
             return None
         return self._row_to_snapshot(row)
+
+    def get_snapshot_by_token(self, web_token: str) -> SnapshotRecord | None:
+        """Fetch a snapshot by its URL web token."""
+        token = web_token.strip()
+        if not token:
+            return None
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    s.id,
+                    s.period_type,
+                    s.created_at,
+                    s.note,
+                    s.report_code,
+                    s.web_token,
+                    s.created_by_id,
+                    s.created_by_name,
+                    COUNT(sm.id) AS member_count
+                FROM snapshots s
+                LEFT JOIN snapshot_members sm ON sm.snapshot_id = s.id
+                WHERE s.web_token = ?
+                GROUP BY s.id
+                """,
+                (token,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_snapshot(row)
+
+    def resolve_snapshot(self, identifier: str | int) -> SnapshotRecord | None:
+        """Resolve a snapshot from a report code (``RPT-0001``), ``#1``, or numeric ID."""
+        if isinstance(identifier, int):
+            return self.get_snapshot(identifier)
+
+        raw = identifier.strip().lstrip("#")
+        if not raw:
+            return None
+
+        # Try exact report_code match (case-insensitive)
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    s.id,
+                    s.period_type,
+                    s.created_at,
+                    s.note,
+                    s.report_code,
+                    s.web_token,
+                    s.created_by_id,
+                    s.created_by_name,
+                    COUNT(sm.id) AS member_count
+                FROM snapshots s
+                LEFT JOIN snapshot_members sm ON sm.snapshot_id = s.id
+                WHERE LOWER(s.report_code) = LOWER(?)
+                GROUP BY s.id
+                """,
+                (raw,),
+            ).fetchone()
+        if row is not None:
+            return self._row_to_snapshot(row)
+
+        match = _REPORT_CODE_RE.match(raw)
+        if match:
+            return self.get_snapshot(int(match.group(1)))
+        return None
 
     def get_snapshot_members(self, snapshot_id: int) -> list[Member]:
         """Return all member rows stored for a snapshot."""
@@ -317,6 +507,10 @@ class ClanDatabase:
                     s.period_type,
                     s.created_at,
                     s.note,
+                    s.report_code,
+                    s.web_token,
+                    s.created_by_id,
+                    s.created_by_name,
                     COUNT(sm.id) AS member_count
                 FROM snapshots s
                 LEFT JOIN snapshot_members sm ON sm.snapshot_id = s.id
@@ -337,6 +531,120 @@ class ClanDatabase:
                 (snapshot_id,),
             )
             return cursor.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Report Comparisons
+    # ------------------------------------------------------------------
+
+    def create_comparison(
+        self,
+        start_snapshot_id: int,
+        end_snapshot_id: int,
+        *,
+        created_at: datetime | None = None,
+        created_by_id: int | None = None,
+        created_by_name: str = "",
+        note: str = "",
+    ) -> ComparisonRecord:
+        """Persist a comparison between two snapshots for hosted HTML links."""
+        timestamp = _utc_now_iso(created_at)
+        web_token = _new_web_token()
+        clean_creator = created_by_name.strip()
+
+        with self._connection() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO report_comparisons (
+                    web_token,
+                    start_snapshot_id,
+                    end_snapshot_id,
+                    created_at,
+                    created_by_id,
+                    created_by_name,
+                    note
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    web_token,
+                    start_snapshot_id,
+                    end_snapshot_id,
+                    timestamp,
+                    created_by_id,
+                    clean_creator,
+                    note,
+                ),
+            )
+            comp_id = int(cursor.lastrowid)
+            comp_code = format_comparison_code(comp_id)
+            conn.execute(
+                "UPDATE report_comparisons SET comparison_code = ? WHERE id = ?",
+                (comp_code, comp_id),
+            )
+
+        return ComparisonRecord(
+            id=comp_id,
+            comparison_code=comp_code,
+            web_token=web_token,
+            start_snapshot_id=start_snapshot_id,
+            end_snapshot_id=end_snapshot_id,
+            created_at=timestamp,
+            created_by_id=created_by_id,
+            created_by_name=clean_creator,
+            note=note,
+        )
+
+    def get_comparison_by_token(self, web_token: str) -> ComparisonRecord | None:
+        """Fetch a persisted comparison by its URL web token."""
+        token = web_token.strip()
+        if not token:
+            return None
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    id,
+                    comparison_code,
+                    web_token,
+                    start_snapshot_id,
+                    end_snapshot_id,
+                    created_at,
+                    created_by_id,
+                    created_by_name,
+                    note
+                FROM report_comparisons
+                WHERE web_token = ?
+                """,
+                (token,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_comparison(row)
+
+    def list_comparisons(self, *, limit: int = 20) -> list[ComparisonRecord]:
+        """List recent report comparisons ordered newest first."""
+        if limit <= 0:
+            return []
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    id,
+                    comparison_code,
+                    web_token,
+                    start_snapshot_id,
+                    end_snapshot_id,
+                    created_at,
+                    created_by_id,
+                    created_by_name,
+                    note
+                FROM report_comparisons
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_comparison(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Member Overrides
@@ -530,12 +838,38 @@ class ClanDatabase:
 
     @staticmethod
     def _row_to_snapshot(row: sqlite3.Row) -> SnapshotRecord:
+        snap_id = int(row["id"])
         return SnapshotRecord(
-            id=int(row["id"]),
+            id=snap_id,
             period_type=str(row["period_type"]),
             created_at=str(row["created_at"]),
             note=str(row["note"]),
             member_count=int(row["member_count"]),
+            report_code=str(row["report_code"] or format_report_code(snap_id)),
+            web_token=str(row["web_token"] or ""),
+            created_by_id=(
+                int(row["created_by_id"]) if row["created_by_id"] is not None else None
+            ),
+            created_by_name=str(row["created_by_name"] or ""),
+        )
+
+    @staticmethod
+    def _row_to_comparison(row: sqlite3.Row) -> ComparisonRecord:
+        comp_id = int(row["id"])
+        return ComparisonRecord(
+            id=comp_id,
+            comparison_code=str(
+                row["comparison_code"] or format_comparison_code(comp_id)
+            ),
+            web_token=str(row["web_token"]),
+            start_snapshot_id=int(row["start_snapshot_id"]),
+            end_snapshot_id=int(row["end_snapshot_id"]),
+            created_at=str(row["created_at"]),
+            created_by_id=(
+                int(row["created_by_id"]) if row["created_by_id"] is not None else None
+            ),
+            created_by_name=str(row["created_by_name"] or ""),
+            note=str(row["note"] or ""),
         )
 
     @staticmethod
